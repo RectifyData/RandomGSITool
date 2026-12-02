@@ -11,7 +11,7 @@ cd OriginGSITool
 
 ### For setting up requirements
 ```
-sudo apt install unace unrar zip unzip p7zip-full p7zip-rar sharutils rar uudeview mpack arj cabextract rename liblzma-dev python3-pip brotli lz4 protobuf-compiler git gawk
+sudo apt install unace unrar zip unzip p7zip-full p7zip-rar sharutils rar uudeview mpack arj cabextract rename liblzma-dev python3-pip brotli lz4 protobuf-compiler git gawk rsync
 pip3 install backports.lzma protobuf twrpdtgen extract-dtb pycryptodome
 ```
 
