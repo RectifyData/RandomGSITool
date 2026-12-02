@@ -1,8 +1,9 @@
 #!/bin/bash
 
-INPUT_DIR=$1
-ROM_TYPE=$2
+INPUT_DIR="$1"
+ROM_TYPE="$2"
 BASE_DIR="Temp/system"
+SUPPORTED_VERSIONS=(12 12.1 13 14 15 16)
 
 usage() {
   echo "Usage: $0 [base_directory] [rom_type]"
@@ -19,25 +20,38 @@ usage() {
 supported_roms() {
     echo "Available ROMs:"
     echo ""
-    declare -a versions=(12 12.1 13 14 15)
-    for version in "${versions[@]}"; do
+    for version in "${SUPPORTED_VERSIONS[@]}"; do
         rom_dir="ROMsPatches/$version"
         if [ -d "$rom_dir" ]; then
-            names=$(find "$rom_dir" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null)
-            filtered=$(echo "$names" | grep -vxF -f <(printf '%s\n' "${versions[@]}"))
+            names=$(find "$rom_dir" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort)
+            filtered=$(echo "$names" | grep -vxF -f <(printf '%s\n' "${SUPPORTED_VERSIONS[@]}"))
             if [ -n "$filtered" ]; then
                 echo "Android $version:"
-                echo "$filtered" | sed 's|^|  - |' | tr '\n' '\n'
+                echo "$filtered" | sed 's|^|  - |'
                 echo ""
             fi
         fi
     done
 }
 
-if [ -z "$2" ]; then
+run_patch() {
+  local script="$1"
+  echo "Running $script"
+  if ! bash "$script" "$BASE_DIR"; then
+    echo "Error: $script failed"
+    exit 1
+  fi
+}
+
+if [ -z "$ROM_TYPE" ]; then
   usage
   supported_roms
   exit 0
+fi
+
+if [ ! -d Patches ] || [ ! -d ROMsPatches ] || [ ! -d Tools ]; then
+  echo "Error: run this script from the root of the RandomGSITool repository"
+  exit 1
 fi
 
 if [ ! -d "$INPUT_DIR" ]; then
@@ -45,37 +59,21 @@ if [ ! -d "$INPUT_DIR" ]; then
   exit 1
 fi
 
-rm -rf "$BASE_DIR"
-mkdir -p "$BASE_DIR"
-echo "Copying to temp directory"
-cp -r "$INPUT_DIR/." "$BASE_DIR/"
-
-SDK_VERSION=$(grep -m1 "ro.build.version.sdk" "$BASE_DIR/system/build.prop" | cut -d '=' -f2 | tr -dc '0-9')
+# Validate the SDK and ROM type before copying anything.
+SDK_VERSION=$(grep -m1 "ro.build.version.sdk" "$INPUT_DIR/system/build.prop" 2>/dev/null | cut -d '=' -f2 | tr -dc '0-9')
 
 if [ -z "$SDK_VERSION" ] || ! [[ "$SDK_VERSION" =~ ^[0-9]+$ ]]; then
-  echo "Error: Unable to read SDK version from '$BASE_DIR/system/build.prop'."
+  echo "Error: Unable to read SDK version from '$INPUT_DIR/system/build.prop'."
   exit 1
 fi
 
 case "$SDK_VERSION" in
-  31)
-    android_version="12"
-    ;;
-  32)
-    android_version="12.1"
-    ;;
-  33)
-    android_version="13"
-    ;;
-  34)
-    android_version="14"
-    ;;
-  35)
-    android_version="15"
-    ;;
-  36)
-    android_version="16"
-    ;;
+  31) android_version="12" ;;
+  32) android_version="12.1" ;;
+  33) android_version="13" ;;
+  34) android_version="14" ;;
+  35) android_version="15" ;;
+  36) android_version="16" ;;
   *)
     echo "Error: Unsupported SDK version $SDK_VERSION"
     exit 1
@@ -95,31 +93,63 @@ if [ ! -d "ROMsPatches/$android_version/$ROM_TYPE" ]; then
   exit 1
 fi
 
+APEX_TAR="Patches/apex/$android_version.tar.xz"
+if [ ! -f "$APEX_TAR" ]; then
+  echo "Error: missing APEX archive $APEX_TAR"
+  exit 1
+fi
+
+rm -rf "$BASE_DIR"
+mkdir -p "$BASE_DIR"
+echo "Copying to temp directory"
+cp -r "$INPUT_DIR/." "$BASE_DIR/" || { echo "Error: copy failed"; exit 1; }
+
 echo "Patching started..."
-Patches/$android_version/make.sh "$BASE_DIR"
-Patches/common/make.sh "$BASE_DIR"
-ROMsPatches/$android_version/$ROM_TYPE/make.sh "$BASE_DIR"
-tar -xf "Patches/apex/$android_version.tar.xz" -C "$BASE_DIR/system/apex"
+run_patch "Patches/$android_version/make.sh"
+run_patch "Patches/common/make.sh"
+run_patch "ROMsPatches/$android_version/$ROM_TYPE/make.sh"
+
+mkdir -p "$BASE_DIR/system/apex"
+if ! tar -xf "$APEX_TAR" -C "$BASE_DIR/system/apex"; then
+  echo "Error: failed to extract $APEX_TAR"
+  exit 1
+fi
 
 if [ -n "$(ls -A "$BASE_DIR/vendor" 2>/dev/null)" ]; then
-  Tools/vendoroverlay/addvo.sh "$BASE_DIR"
+  if ! Tools/vendoroverlay/addvo.sh "$BASE_DIR"; then
+    echo "Error: vendor overlay failed"
+    exit 1
+  fi
   rm -rf "$BASE_DIR/vendor/"*
 fi
 
-if [[ $(grep "ro.build.display.id" "$BASE_DIR/system/build.prop") ]]; then
-    displayid="ro.build.display.id"
-elif [[ $(grep "ro.system.build.id" "$BASE_DIR/system/build.prop") ]]; then
-    displayid="ro.system.build.id"
-elif [[ $(grep "ro.build.id" "$BASE_DIR/system/build.prop") ]]; then
-    displayid="ro.build.id"
+# Rewrite the display id. Only anchored keys are matched, and a missing key
+# is reported instead of letting an empty pattern hit every line.
+BUILD_PROP="$BASE_DIR/system/build.prop"
+displayid=""
+for key in ro.build.display.id ro.system.build.id ro.build.id; do
+  if grep -q "^$key=" "$BUILD_PROP"; then
+    displayid="$key"
+    break
+  fi
+done
+
+if [ -n "$displayid" ]; then
+  key_re="${displayid//./\\.}"
+  sed -i "s|^${key_re}=.*|${displayid}=Builded.by.defnotegor.Using.FoxetGSITool|" "$BUILD_PROP"
+else
+  echo "Warning: no display id property found in $BUILD_PROP; leaving it unchanged"
 fi
-displayid2=$(echo "$displayid" | sed 's/\./\\./g')
-bdisplay=$(grep "$displayid" "$BASE_DIR/system/build.prop" | sed 's/\./\\./g; s:/:\\/:g; s/\,/\\,/g; s/\ /\\ /g')
-sed -i "s/$bdisplay/$displayid2=Builded\.by\.defnotegor\.Using\.FoxetGSITool/" "$BASE_DIR/system/build.prop"
 
 current_date=$(date +"%Y-%m-%d")
+output_name="$ROM_TYPE-AB-$android_version-$current_date-FoxetGSI.img"
 
-echo "Create $ROM_TYPE-AB-$android_version-$current_date.img"
+echo "Create $output_name"
 rm -rf "Output"
 mkdir -p "Output"
-Tools/mkimage/mkimage.sh "$BASE_DIR" "Output/$ROM_TYPE-AB-$android_version-$current_date-FoxetGSI.img"
+if ! Tools/mkimage/mkimage.sh "$BASE_DIR" "Output/$output_name"; then
+  echo "Error: image creation failed"
+  exit 1
+fi
+
+echo "Done: Output/$output_name"
